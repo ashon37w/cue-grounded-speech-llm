@@ -1,0 +1,208 @@
+"""Model loading utilities for cue-grounded speech training."""
+from typing import Optional
+import torch
+from transformers import AutoProcessor, AutoModelForCausalLM
+from peft import LoraConfig, get_peft_model, PeftModel
+
+from cue_speech.models.backbone import BackboneConfig
+
+
+def get_device_map_for_memory(device: str = "cuda") -> Optional[dict]:
+    """Get device map configuration for memory-efficient loading.
+
+    Args:
+        device: Target device ('cuda' or 'cpu')
+
+    Returns:
+        Device map dict or None for CPU
+    """
+    if device == "cuda" and torch.cuda.is_available():
+        return "auto"
+    return None
+
+
+def get_dtype_for_model(dtype_str: str) -> torch.dtype:
+    """Convert dtype string to torch dtype.
+
+    Args:
+        dtype_str: Dtype string ('float32', 'float16', 'bfloat16')
+
+    Returns:
+        Corresponding torch dtype
+    """
+    dtype_map = {
+        "float32": torch.float32,
+        "float16": torch.float16,
+        "bfloat16": torch.bfloat16,
+    }
+    return dtype_map.get(dtype_str, torch.float16)
+
+
+def get_lora_target_modules(model_id: str) -> list[str]:
+    """Get LoRA target modules based on model architecture.
+
+    Args:
+        model_id: HuggingFace model identifier
+
+    Returns:
+        List of module names to apply LoRA to
+    """
+    # Qwen2-Audio models typically use these attention modules
+    audio_model_targets = ["q_proj", "v_proj", "k_proj", "o_proj"]
+
+    # For smaller models or specific architectures
+    if "2.5B" in model_id or "mini" in model_id.lower():
+        return ["q_proj", "v_proj"]
+
+    return audio_model_targets
+
+
+def load_model_for_training(
+    config: BackboneConfig,
+    use_8bit: bool = False,
+    use_4bit: bool = False,
+    resume_from_checkpoint: Optional[str] = None,
+) -> tuple:
+    """Load model with LoRA for training.
+
+    Args:
+        config: Backbone configuration
+        use_8bit: Whether to use 8-bit quantization
+        use_4bit: Whether to use 4-bit quantization
+        resume_from_checkpoint: Optional checkpoint path to resume from
+
+    Returns:
+        tuple: (model, processor, device)
+
+    Raises:
+        ImportError: If quantization libs not available when requested
+    """
+    print(f"Loading model: {config.model_id}")
+    print(f"Device: {config.device}, Dtype: {config.dtype}")
+
+    # Load processor
+    processor = AutoProcessor.from_pretrained(
+        config.model_id,
+        trust_remote_code=True,
+    )
+    print("Processor loaded successfully")
+
+    # Determine dtype
+    dtype = get_dtype_for_model(config.dtype)
+
+    # Prepare model loading kwargs
+    load_kwargs = {
+        "torch_dtype": dtype,
+        "trust_remote_code": True,
+    }
+
+    # Handle device mapping
+    if config.device == "cuda" and torch.cuda.is_available():
+        load_kwargs["device_map"] = get_device_map_for_memory("cuda")
+    elif config.device == "cpu":
+        load_kwargs["device_map"] = None
+    else:
+        load_kwargs["device_map"] = "auto"
+
+    # Add quantization if requested
+    if use_8bit:
+        try:
+            from transformers import BitsAndBytesConfig
+            load_kwargs["quantization_config"] = BitsAndBytesConfig(
+                load_in_8bit=True,
+            )
+        except ImportError:
+            print("Warning: bitsandbytes not available, skipping 8-bit quantization")
+            use_8bit = False
+
+    if use_4bit:
+        try:
+            from transformers import BitsAndBytesConfig
+            load_kwargs["quantization_config"] = BitsAndBytesConfig(
+                load_in_4bit=True,
+                bnb_4bit_compute_dtype=dtype,
+            )
+        except ImportError:
+            print("Warning: bitsandbytes not available, skipping 4-bit quantization")
+            use_4bit = False
+
+    # Load base model
+    print("Loading base model (this may take a while for first download)...")
+    model = AutoModelForCausalLM.from_pretrained(
+        config.model_id,
+        **load_kwargs,
+    )
+    print("Base model loaded successfully")
+
+    # Get appropriate target modules for LoRA
+    target_modules = get_lora_target_modules(config.model_id)
+
+    # Create LoRA configuration
+    lora_config = LoraConfig(
+        r=config.lora_r if hasattr(config, 'lora_r') else 8,
+        lora_alpha=config.lora_alpha if hasattr(config, 'lora_alpha') else 16,
+        target_modules=target_modules,
+        lora_dropout=0.1,
+        bias="none",
+        task_type="CAUSAL_LM",
+    )
+
+    # Apply LoRA to model
+    if resume_from_checkpoint:
+        print(f"Loading from checkpoint: {resume_from_checkpoint}")
+        # Resume from a PEFT checkpoint
+        model = PeftModel.from_pretrained(model, resume_from_checkpoint)
+    else:
+        print("Applying LoRA configuration...")
+        model = get_peft_model(model, lora_config)
+
+    model.print_trainable_parameters()
+
+    return model, processor, config.device
+
+
+def load_model_for_inference(
+    config: BackboneConfig,
+    checkpoint_path: Optional[str] = None,
+) -> tuple:
+    """Load model for inference (optionally with LoRA weights).
+
+    Args:
+        config: Backbone configuration
+        checkpoint_path: Optional path to LoRA checkpoint
+
+    Returns:
+        tuple: (model, processor, device)
+    """
+    print(f"Loading model for inference: {config.model_id}")
+
+    # Load processor
+    processor = AutoProcessor.from_pretrained(
+        config.model_id,
+        trust_remote_code=True,
+    )
+
+    # Determine dtype
+    dtype = get_dtype_for_model(config.dtype)
+
+    # Load base model in inference mode (eval)
+    load_kwargs = {
+        "torch_dtype": dtype,
+        "trust_remote_code": True,
+        "device_map": "auto" if config.device == "cuda" else None,
+    }
+
+    model = AutoModelForCausalLM.from_pretrained(
+        config.model_id,
+        **load_kwargs,
+    )
+
+    # Load LoRA weights if provided
+    if checkpoint_path:
+        print(f"Loading LoRA weights from: {checkpoint_path}")
+        model = PeftModel.from_pretrained(model, checkpoint_path)
+        model.eval()
+    else:
+        model.eval()
+
+    return model, processor, config.device
