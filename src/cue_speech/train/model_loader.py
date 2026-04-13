@@ -1,8 +1,8 @@
 """Model loading utilities for cue-grounded speech training."""
 from typing import Optional, Union
 import torch
-from transformers import AutoProcessor
-from peft import LoraConfig, get_peft_model, PeftModel
+from transformers import AutoProcessor, BitsAndBytesConfig
+from peft import LoraConfig, get_peft_model, PeftModel, prepare_model_for_kbit_training
 
 from cue_speech.models.backbone import BackboneConfig
 
@@ -78,32 +78,43 @@ def get_lora_target_modules(model_id: str) -> list[str]:
     Returns:
         List of module names to apply LoRA to
     """
-    # Qwen2-Audio models typically use these attention modules
-    audio_model_targets = ["q_proj", "v_proj", "k_proj", "o_proj"]
+    # Audio models - full attention
+    if "Qwen2-Audio" in model_id or "qwen2-audio" in model_id.lower():
+        return ["q_proj", "v_proj", "k_proj", "o_proj"]
 
-    # For smaller models or specific architectures
-    if "2.5B" in model_id or "mini" in model_id.lower():
+    # Qwen2.5 models (text-only) - standard attention
+    if "Qwen2.5" in model_id or "Qwen2-7B" in model_id:
+        return ["q_proj", "v_proj", "k_proj", "o_proj"]
+
+    # Smaller models or specific architectures
+    if "2.5B" in model_id or "mini" in model_id.lower() or "phi" in model_id.lower():
         return ["q_proj", "v_proj"]
 
-    return audio_model_targets
+    # Default for text models
+    return ["q_proj", "v_proj", "k_proj", "o_proj"]
 
 
 def load_model_for_training(
     config: BackboneConfig,
     use_8bit: bool = False,
-    use_4bit: bool = False,
+    use_4bit: bool = True,
     resume_from_checkpoint: Optional[str] = None,
+    use_gradient_checkpointing: bool = True,
 ) -> tuple:
     """Load model with LoRA for training.
 
     Args:
         config: Backbone configuration
         use_8bit: Whether to use 8-bit quantization
-        use_4bit: Whether to use 4-bit quantization
+        use_4bit: Whether to use 4-bit quantization (default: True for memory efficiency)
         resume_from_checkpoint: Optional checkpoint path to resume from
+        use_gradient_checkpointing: Enable gradient checkpointing to save memory
 
     Returns:
-        tuple: (model, processor, device)
+        tuple: (model, tokenizer, device)
+            - model: LoRA-adapted model in training mode
+            - tokenizer: The tokenizer (AutoTokenizer or equivalent)
+            - device: Device string
 
     Raises:
         ImportError: If quantization libs not available when requested
@@ -111,15 +122,33 @@ def load_model_for_training(
     print(f"Loading model: {config.model_id}")
     print(f"Device: {config.device}, Dtype: {config.dtype}")
 
-    # Load processor
-    processor = AutoProcessor.from_pretrained(
-        config.model_id,
-        trust_remote_code=True,
-    )
-    print("Processor loaded successfully")
-
     # Determine dtype
     dtype = get_dtype_for_model(config.dtype)
+
+    # Load tokenizer - prefer AutoTokenizer for text-only models
+    # Use AutoProcessor only if it's a true multimodal model
+    try:
+        from transformers import AutoTokenizer
+        tokenizer = AutoTokenizer.from_pretrained(
+            config.model_id,
+            trust_remote_code=True,
+        )
+        print("Tokenizer (AutoTokenizer) loaded successfully")
+    except Exception as e:
+        # Fallback to AutoProcessor for multimodal models
+        processor = AutoProcessor.from_pretrained(
+            config.model_id,
+            trust_remote_code=True,
+        )
+        # If processor is actually a tokenizer (text-only model),
+        # use it directly
+        from transformers.tokenization_utils_base import PreTrainedTokenizerBase
+        if isinstance(processor, PreTrainedTokenizerBase):
+            tokenizer = processor
+            print("Tokenizer (via AutoProcessor) loaded successfully")
+        else:
+            tokenizer = processor.tokenizer
+            print("Processor loaded successfully")
 
     # Prepare model loading kwargs
     load_kwargs = {
@@ -138,21 +167,22 @@ def load_model_for_training(
     # Add quantization if requested
     if use_8bit:
         try:
-            from transformers import BitsAndBytesConfig
             load_kwargs["quantization_config"] = BitsAndBytesConfig(
                 load_in_8bit=True,
             )
+            print("Using 8-bit quantization")
         except ImportError:
             print("Warning: bitsandbytes not available, skipping 8-bit quantization")
             use_8bit = False
 
-    if use_4bit:
+    if use_4bit and not use_8bit:
         try:
-            from transformers import BitsAndBytesConfig
             load_kwargs["quantization_config"] = BitsAndBytesConfig(
                 load_in_4bit=True,
                 bnb_4bit_compute_dtype=dtype,
+                bnb_4bit_quant_type="nf4",
             )
+            print("Using 4-bit NF4 quantization")
         except ImportError:
             print("Warning: bitsandbytes not available, skipping 4-bit quantization")
             use_4bit = False
@@ -168,6 +198,13 @@ def load_model_for_training(
         **load_kwargs,
     )
     print("Base model loaded successfully")
+
+    # Apply quantization preparation if needed
+    if use_4bit or use_8bit:
+        model = prepare_model_for_kbit_training(model, use_gradient_checkpointing=use_gradient_checkpointing)
+    elif use_gradient_checkpointing and hasattr(model, "gradient_checkpointing_enable"):
+        model.gradient_checkpointing_enable()
+        print("Gradient checkpointing enabled")
 
     # Get appropriate target modules for LoRA
     target_modules = get_lora_target_modules(config.model_id)
@@ -193,7 +230,7 @@ def load_model_for_training(
 
     model.print_trainable_parameters()
 
-    return model, processor, config.device
+    return model, tokenizer, config.device
 
 
 def load_model_for_inference(
