@@ -1,0 +1,128 @@
+{
+  "$defs": {
+    "SpeakerMeta": {
+      "properties": {
+        "lang": {
+          "default": "zh",
+          "title": "Lang",
+          "type": "string"
+        },
+        "gender": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Gender"
+        }
+      },
+      "title": "SpeakerMeta",
+      "type": "object"
+    }
+  },
+  "properties": {
+    "sample_id": {
+      "title": "Sample Id",
+      "type": "string"
+    },
+    "audio_path": {
+      "title": "Audio Path",
+      "type": "string"
+    },
+    "transcript": {
+      "title": "Transcript",
+      "type": "string"
+    },
+    "task_type": {
+      "enum": [
+        "prosody",
+        "overlap",
+        "repair"
+      ],
+      "title": "Task Type",
+      "type": "string"
+    },
+    "question": {
+      "title": "Question",
+      "type": "string"
+    },
+    "answer": {
+      "title": "Answer",
+      "type": "string"
+    },
+    "cue_labels": {
+      "additionalProperties": {
+        "type": "string"
+      },
+      "title": "Cue Labels",
+      "type": "object"
+    },
+    "split": {
+      "enum": [
+        "train",
+        "dev",
+        "test"
+      ],
+      "title": "Split",
+      "type": "string"
+    },
+    "source": {
+      "enum": [
+        "public",
+        "synthetic",
+        "manual"
+      ],
+      "title": "Source",
+      "type": "string"
+    },
+    "speaker_meta": {
+      "$ref": "#/$defs/SpeakerMeta"
+    },
+    "transcript_variant": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Transcript Variant"
+    },
+    "metadata": {
+      "additionalProperties": {
+        "anyOf": [
+          {
+            "type": "string"
+          },
+          {
+            "type": "integer"
+          },
+          {
+            "type": "number"
+          }
+        ]
+      },
+      "title": "Metadata",
+      "type": "object"
+    }
+  },
+  "required": [
+    "sample_id",
+    "audio_path",
+    "transcript",
+    "task_type",
+    "question",
+    "answer",
+    "cue_labels",
+    "split",
+    "source"
+  ],
+  "title": "CueSpeechSample",
+  "type": "object"
+}
