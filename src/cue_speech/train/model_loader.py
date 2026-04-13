@@ -1,10 +1,41 @@
 """Model loading utilities for cue-grounded speech training."""
-from typing import Optional
+from typing import Optional, Union
 import torch
-from transformers import AutoProcessor, AutoModelForCausalLM
+from transformers import AutoProcessor
 from peft import LoraConfig, get_peft_model, PeftModel
 
 from cue_speech.models.backbone import BackboneConfig
+
+
+def get_model_class_for_id(model_id: str):
+    """Get the appropriate model class for the given model ID.
+
+    Args:
+        model_id: HuggingFace model identifier
+
+    Returns:
+        Model class to use for loading
+    """
+    from transformers import AutoModelForCausalLM
+
+    # Qwen2-Audio models
+    if "Qwen2-Audio" in model_id or "qwen2-audio" in model_id.lower():
+        try:
+            from transformers import Qwen2AudioForConditionalGeneration
+            return Qwen2AudioForConditionalGeneration
+        except ImportError:
+            pass
+
+    # MiniCPM-o models
+    if "MiniCPM-o" in model_id:
+        try:
+            from transformers import MiniCPMOForCausalLM
+            return MiniCPMOForCausalLM
+        except ImportError:
+            pass
+
+    # Default to AutoModelForCausalLM
+    return AutoModelForCausalLM
 
 
 def get_device_map_for_memory(device: str = "cuda") -> Optional[dict]:
@@ -126,9 +157,13 @@ def load_model_for_training(
             print("Warning: bitsandbytes not available, skipping 4-bit quantization")
             use_4bit = False
 
+    # Get appropriate model class
+    model_class = get_model_class_for_id(config.model_id)
+    print(f"Using model class: {model_class.__name__}")
+
     # Load base model
     print("Loading base model (this may take a while for first download)...")
-    model = AutoModelForCausalLM.from_pretrained(
+    model = model_class.from_pretrained(
         config.model_id,
         **load_kwargs,
     )
@@ -185,6 +220,9 @@ def load_model_for_inference(
     # Determine dtype
     dtype = get_dtype_for_model(config.dtype)
 
+    # Get appropriate model class
+    model_class = get_model_class_for_id(config.model_id)
+
     # Load base model in inference mode (eval)
     load_kwargs = {
         "torch_dtype": dtype,
@@ -192,7 +230,7 @@ def load_model_for_inference(
         "device_map": "auto" if config.device == "cuda" else None,
     }
 
-    model = AutoModelForCausalLM.from_pretrained(
+    model = model_class.from_pretrained(
         config.model_id,
         **load_kwargs,
     )
